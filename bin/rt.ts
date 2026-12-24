@@ -1,18 +1,20 @@
 #!/usr/bin/env node
 // unity-rt CLI
-import { existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import { type AgentState, askAgent, tellAgent } from '../src/agent.ts'
 import { removePath } from '../src/files.ts'
-import { actUntil, CompileError, describe, evalCode, listTargets, type Met, mute, newErrors, pause, play, press, pressKeys, requireCli, resize, scroll, setSpeed, shot, step, stop, syncRunning, type Target, waitCalm, waitCondition } from '../src/game.ts'
+import { armPlayHook, actUntil, CompileError, describe, evalCode, listTargets, type Met, mute, newErrors, pause, play, press, pressKeys, requireCli, resize, scroll, setSpeed, shot, step, stop, syncRunning, type Target, waitCalm, waitCondition } from '../src/game.ts'
 import { chooseSlot, claim, COPY_MS, copyLife, ensureSlot, IDLE_MS, isOpening, liveOwners, markBusy, offerViewer, oldEditor, release, usedByOthers, viewerUrl, waitReaders } from '../src/life.ts'
 import { allMemos, eraseMemos, type Memo, readMemo, writeMemo } from '../src/memo.ts'
 import { begin, type Kind } from '../src/recent.ts'
 import { assertSource, checkName, copyEdits, EDITS, editsHint, filesNamed, isProtected, isStale, lastUsed, loadSlot, lockChoice, lockSlot, markUsed, notFolderAbove, projectRoot, registerSlot, sameSource, setProtected, setStale, type Slot, slotDir, slotExists, slotNames, stopEditor, type SyncResult, syncSlot, updateSlot } from '../src/slot.ts'
 import { findSession, freeMemory, freePort, isAlive } from '../src/sys.ts'
 import { archiveSaved, assertRemovable, emptyTrash, removeSlot, tidy } from '../src/tidy.ts'
-import { CLI_ENV, command } from '../src/unity.ts'
+import { CLI_ENV, command, editorAppPath, hasCli, hubEditor } from '../src/unity.ts'
+import { listCheats, runCheat } from '../src/cheats.ts'
+import { playHookFile, playHookPlaces, powerSaveFiles, profileFile, profilePlaces, profileSettings, readProfile } from '../src/profile.ts'
 import { serveViewer, stopViewer, viewerInfo } from '../src/view.ts'
 
 const USAGE = `사용법: unity-rt <명령> [슬롯] [인자]
@@ -25,6 +27,11 @@ const USAGE = `사용법: unity-rt <명령> [슬롯] [인자]
   protect, unprotect                   삭제 방지 켜기, 끄기. 켠 사본은 자동 정리와 clean, close 가 지우지 않는다
   restart                              Unity 를 껐다 켜기. 무한 루프 등으로 멈췄을 때 쓴다. 원본의 최신 코드를 반영하고 사본에서 고친 파일은 둔다
   status, list                         상태, 모든 슬롯
+  doctor [프로젝트 폴더]                이 프로젝트의 Unity 버전이 깔려 있는지 (JSON)
+  cheats [--json], cheat '묶음/이름' [값]
+                                       게임에 있는 치트(SRDebugger) 목록 보기, 실행. 값이 있는 치트는 값을 주면 바꾸고 안 주면 지금 값을 본다
+  profile [프로젝트 폴더] [--path | --hook]
+                                       프로젝트 프로필(그 게임에 들어가는 법, 지킬 것) 보기. --path 는 프로필, --hook 은 시작 훅의 파일 위치만
   memo ['내용']                        사본의 제목 메모 쓰기 (로그인한 계정 등). 내용 없이 쓰면 모든 메모 보기, '' 는 지우기
 
 게임 조작
@@ -86,6 +93,7 @@ const OPTIONS: Record<string, { values?: string[], flags?: string[], args: [min:
   screenshot: { args: [0, 1] },
   logs: { values: ['level', 'grep', 'tail'], flags: ['since-play', 'full'], args: [0, 0] },
   eval: { values: ['file', 'timeout'], args: [0, 1] },
+  cheats: { flags: ['json'], args: [0, 0] }, cheat: { args: [1, 2] },
   wait: { values: ['speed', 'timeout'], flags: ['pause'], args: [1, 1] },
   sync: { values: ['scene'], flags: ['play', 'fast', 'keep'], args: [0, 0] },
   // 내부용: 뷰어 서버, 화면의 다시 켜기 버튼, 뒤에서 정리
@@ -105,6 +113,8 @@ const SIMILAR: Record<string, string> = {
 }
 
 const out = (s: string) => console.log(s)
+// 앱의 버튼으로 실행한 명령은 사용자가 한 일로 적는다
+const WHO = process.env.UNITY_RT_ACTOR === 'user' ? 'user' as const : 'ai' as const
 // 진행 메시지. stdout 은 결과 전용
 const info = (s: string) => console.error(s)
 
@@ -152,7 +162,10 @@ const speedOf = (text: string) => {
  * - 여러 개면 고르지 않고 실패한다. 다른 세션의 게임을 조작할 수 있다
  */
 async function pickSlot(cmd: string, p: Parsed, [min, max] = OPTIONS[cmd].args): Promise<string> {
-  const named = p.args[0] && /^[^./\\][^/\\]*$/.test(p.args[0]) && slotExists(p.args[0]) ? p.args.shift() : undefined
+  // 첫 인자가 슬롯 이름인지 본다. 식이나 코드면(큰따옴표, >, ? 등) Windows 에서는 이름으로 쓸 수 없는 글자라 slotExists 가 던진다 (0.6.0 실측:
+  // eval 'return "a";' 가 「슬롯 이름으로 쓸 수 없음」 으로 실패). 그러면 이름이 아닌 것으로 본다
+  const isSlot = (name: string) => { try { return slotExists(name) } catch { return false } }
+  const named = p.args[0] && /^[^./\\][^/\\]*$/.test(p.args[0]) && isSlot(p.args[0]) ? p.args.shift() : undefined
   if (p.args.length > max) {
     if (!named && p.args.length === max + 1) loadSlot(p.args[0]) // 슬롯 이름을 잘못 쓴 것. 있는 이름을 알려 주며 실패한다
     throw new Error(`필요 없는 인자: ${p.args.slice(max).join(' ')}\n${usageOf(cmd)}`)
@@ -225,7 +238,7 @@ async function ready(name: string): Promise<Slot> {
  */
 async function working<T>(name: string, kind: Kind, text: string, work: () => Promise<T>, done?: (r: T) => string): Promise<T> {
   const release = await markBusy(name)
-  const end = begin(name, 'ai', kind, text)
+  const end = begin(name, WHO, kind, text)
   try {
     const r = await work()
     end(false, done?.(r))
@@ -311,6 +324,15 @@ async function open(p: Parsed): Promise<void> {
   // 'open && play' 로 묶어 실행해도 빠진 채로 시작하지 않게 실패로 끝낸다
   if (slot.leftOut) { out(`[rt] ${leftOutText(slot, slot.leftOut)}\n${PUT_BACK}`); process.exitCode = 1 }
   out(`슬롯: ${name}\n화면: ${viewerUrl(slot)}\n사본: ${slot.project}`)
+  const guide = profileFile(source)
+  if (guide) out(`프로필: ${guide} (이 게임에 들어가는 법과 지킬 것. 시작하기 전에 읽기)`)
+  const hook = playHookFile(source)
+  if (hook) out(`시작 훅: ${hook} (게임이 실행 중인 동안 스스로 불림)`)
+  else {
+    // 방치형 게임은 조작이 없으면 절전 화면이 게임을 덮는다. 사본은 아무도 손을 대지 않는다
+    const saver = await powerSaveFiles(source).catch(() => [])
+    if (saver.length > 0) out(`[rt] 절전 모드로 보이는 코드가 있음: ${saver.join(', ')}\n  조작이 없으면 절전 화면이 게임을 덮어 사본에서는 그 화면만 보게 됨. 시작 훅에서 끄기를 권함 (skills/unity-rt/references/boot.md 의 "시작 훅"). 훅 위치: unity-rt profile --hook`)
+  }
   const r = await askAgent(slot)
   if (r.kind === 'ok') {
     out(`상태: ${describe(r.state)}`)
@@ -343,7 +365,7 @@ async function sync(name: string, keep: boolean, replay: boolean, note?: string)
   const slot = keep ? await ready(name) : await ensureSlot(name, info)
   if (synced) {
     const s = await waitCalm(slot)
-    begin(name, 'ai', 'sync', note ?? syncText(synced))(s.compileFailed)
+    begin(name, WHO, 'sync', note ?? syncText(synced))(s.compileFailed)
     if (s.compileFailed) throw new Error(`컴파일 오류\n${s.compileErrors.join('\n')}`)
     return
   }
@@ -404,7 +426,7 @@ function printTable(table: string[][]): void {
 function reportNotes(slot: Slot, s: AgentState | undefined): void {
   const memo = readMemo(slot)
   if (memo) out(`메모: ${memo.text} (${ago((Date.now() - memo.at) / 1000)})`)
-  if (s?.deviceIdError) out(`[rt] 기기 ID 를 나누지 못함. 기기 ID 로 로그인하는 게임이면 사용자 에디터와 같은 계정이 됨: ${s.deviceIdError}`)
+  if (s?.deviceIdError && profileSettings(slot.source).deviceIdLogin !== false) out(`[rt] 기기 ID 를 나누지 못함. 기기 ID 로 로그인하는 게임이면 사용자 에디터와 같은 계정이 됨: ${s.deviceIdError}`)
 }
 
 function memo(name: string, text: string | undefined): void {
@@ -579,6 +601,7 @@ async function passthrough(argv: string[]): Promise<void> {
 async function start(slot: Slot, p: Parsed, timeoutMs: number): Promise<AgentState> {
   const from = Date.now(), fast = p.flag.has('fast')
   const s = await working(slot.name, 'play', p.opt.note ?? '게임 시작', () => play(slot, p.opt.scene, timeoutMs, fast, !p.opt.until))
+  if (s.isPlaying) await armPlayHook(slot, s, info)
   if (!s.scene && !p.opt.scene && s.playedAt >= from) {
     const scenes = (await filesNamed(join(slot.project, 'Assets'), '.unity')).map(f => f.slice(slot.project.length + 1).replaceAll(sep, '/')).sort()
     if (scenes.length > 0) info(`[rt] Build Settings 에 장면이 없어 빈 장면으로 시작함. 장면을 정하려면 stop 한 뒤: unity-rt play --scene <경로>\n  있는 장면 ${scenes.length}개: ${scenes.slice(0, 5).join(', ')}`)
@@ -597,10 +620,41 @@ const CONTROL: Record<string, { text: string, act: (slot: Slot, count: number) =
   unmute: { text: '소리 켜기', act: s => mute(s, false) },
 }
 
+/**
+ * [프로젝트 프로필 보기]
+ * - 프로필 글만 출력한다. 앱이 그대로 가져다 쓴다. 없으면 아무것도 출력하지 않고, 만들 곳을 알린다
+ */
+function profile(argv: string[]): void {
+  const source = projectRoot(argv.find(a => !a.startsWith('--')) ?? process.cwd())
+  if (!source) throw new Error('Unity 프로젝트 폴더가 아님. 사용법: unity-rt profile [프로젝트 폴더] [--path]')
+  if (argv.includes('--path')) { out(profileFile(source) ?? profilePlaces(source)[0]); return }
+  if (argv.includes('--hook')) { out(playHookFile(source) ?? playHookPlaces(source)[0]); return }
+  const text = readProfile(source)
+  if (text === undefined) info(`[rt] 프로필 없음. 만들 곳: ${profilePlaces(source).join(' 또는 ')}`)
+  else out(text.trimEnd())
+}
+
+/**
+ * [이 프로젝트를 열 준비가 됐는지]
+ * - 앱의 시작 준비 화면이 읽는다. 프로젝트의 Unity 버전이 깔려 있는지를 공식 CLI 없이 본다
+ * - revision: Unity Hub 에 그 버전의 설치 창을 띄울 때 쓴다 (unityhub://<버전>/<revision>)
+ */
+async function doctor(argv: string[]): Promise<void> {
+  const source = projectRoot(argv.find(a => !a.startsWith('--')) ?? process.cwd())
+  if (!source) throw new Error('Unity 프로젝트 폴더가 아님. 사용법: unity-rt doctor [프로젝트 폴더]')
+  const text = readFileSync(join(source, 'ProjectSettings', 'ProjectVersion.txt'), 'utf8')
+  const unityVersion = text.match(/m_EditorVersion:\s*(\S+)/)?.[1] ?? '', revision = text.match(/m_EditorVersionWithRevision:.*\((\w+)\)/)?.[1] ?? ''
+  const supported = Number(unityVersion.split('.')[0]) >= 6000
+  const editor = supported ? hubEditor(unityVersion) ?? await editorAppPath(unityVersion).catch(() => null) : null
+  out(JSON.stringify({ project: source, unityVersion, revision, supported, editor, cli: await hasCli() }))
+}
+
 async function main(): Promise<void> {
   const [cmd, ...argv] = process.argv.slice(2)
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') { out(USAGE); return }
   if (cmd === 'unity') return passthrough(argv)
+  if (cmd === 'profile') return profile(argv)
+  if (cmd === 'doctor') return doctor(argv)
   if (!Object.hasOwn(OPTIONS, cmd)) {
     const near = Object.hasOwn(SIMILAR, cmd) ? SIMILAR[cmd] : undefined
     throw new Error(near ? `${cmd} 명령은 없음. 대신: unity-rt ${near}` : `없는 명령: ${cmd}\n${USAGE}`)
@@ -627,7 +681,7 @@ async function main(): Promise<void> {
   if (cmd === 'close') return close(name)
   if (cmd === 'protect' || cmd === 'unprotect') {
     await setProtected(name, cmd === 'protect')
-    begin(name, 'ai', cmd, cmd === 'protect' ? '삭제 방지 켜기' : '삭제 방지 끄기')()
+    begin(name, WHO, cmd, cmd === 'protect' ? '삭제 방지 켜기' : '삭제 방지 끄기')()
     out(cmd === 'protect' ? `[rt] 삭제 방지 켬: ${name}. 끄기: unity-rt unprotect ${name}` : `[rt] 삭제 방지 끔: ${name}`)
     return
   }
@@ -695,6 +749,23 @@ function game(cmd: string, p: Parsed): (slot: Slot) => Promise<void> {
       const r = await working(slot.name, 'other', note ?? '게임 코드 실행', () => evalCode(slot, file ? { file } : { code: p.args[0] }, timeout / 1000))
       out(typeof r === 'string' ? r : JSON.stringify(r, null, 2))
     }
+  }
+  if (cmd === 'cheats') return async slot => {
+    await requireCli(slot)
+    const r = await working(slot.name, 'other', note ?? '치트 목록 보기', () => listCheats(slot))
+    if (p.flag.has('json')) return out(JSON.stringify(r))
+    if (!r.source) return out('[rt] 이 게임에는 치트 목록(SRDebugger)이 없음')
+    if (!r.playing) return out('[rt] 게임이 실행 중이 아니라 치트가 없음. 먼저: unity-rt play')
+    let group = ''
+    for (const c of r.items) {
+      if (c.group !== group) out(`\n[${group = c.group}]`)
+      out(`  ${c.name}${c.kind === 'action' ? '' : `  = ${JSON.stringify(c.value)}${c.kind === 'info' ? ' (보기만)' : ''}${c.choices ? `  (${c.choices.join(' | ')})` : ''}`}`)
+    }
+    out(`\n실행: unity-rt cheat '묶음/이름' [값]`)
+  }
+  if (cmd === 'cheat') return async slot => {
+    await requireCli(slot)
+    out(await working(slot.name, 'other', note ?? `치트: ${p.args[0]}`, () => runCheat(slot, p.args[0], p.args[1])))
   }
   if (cmd === 'wait') {
     const timeoutMs = seconds(p.opt.timeout, 60)

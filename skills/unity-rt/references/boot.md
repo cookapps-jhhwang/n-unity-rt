@@ -30,3 +30,25 @@
 5. **상태는 게임 코드로 만든다**: 유저 데이터를 eval 로 채우되 값만 바꾸지 말고 게임이 쓰는 확정, 이벤트 함수(편집 시작, 확정, 장착 등)를 불러 실제 흐름이 반영되게 한다
 6. **확인한다**: `screenshot` 으로 화면을 보고, 실제 유닛, UI 가 가진 런타임 값을 읽는다
 7. **원래대로**: `unity-rt stop`, `unity-rt sync`. 되돌린 파일 목록이 출력된다. 보고에 어느 파일의 어느 줄을 임시로 바꿨는지 적는다
+
+## 시작 훅 (게임을 시작할 때마다 스스로 도는 코드)
+
+절전 모드 끄기처럼 매번 해야 하는 준비는 프로젝트의 시작 훅에 넣는다. 명령으로 시작하든 사용자가 화면의 버튼으로 시작하든 걸린다.
+
+- 위치: `unity-rt profile --hook` 가 알려 준다. 프로젝트 안 `.unity-rt/on-play.cs`(팀이 같이 씀) 또는 `~/.unity-rt/profiles/<프로젝트 폴더 이름>.on-play.cs`
+- 내용: `bool` 을 돌려주는 C# 문장들. 형식 선언과 `using` 은 쓰지 않고 이름을 끝까지 적는다. 게임이 실행 중인 동안 0.5초쯤마다 불린다
+  - `true`: 할 일을 다 했다. 이번 판에서는 더 부르지 않는다. 게임을 다시 시작하면 처음부터 다시 부른다
+  - `false`: 다음에 또 부른다. 유저 데이터처럼 늦게 준비되는 것을 기다리거나, 서버 응답으로 설정이 다시 켜질 수 있어 계속 지켜볼 때
+  - 예외를 내면 경고를 남기고 이번 판에서는 그만 부른다. 아직 준비가 안 돼서 나는 예외는 훅 안에서 잡고 `false` 를 돌려준다
+- `internal` 형식은 리플렉션으로 부른다 ([eval.md](eval.md)). 못 찾으면 경고를 한 번 남기고 `true` 를 돌려줘, 이름이 바뀐 것을 알 수 있게 한다
+- 훅을 고치면 다음 명령이나 화면이 다시 건다. 잘 걸렸는지는 `unity-rt logs --grep 'unity-rt'` 로 본다
+- 훅은 게임 상태를 바꾼다. 무엇을 끄는지 프로필에 한 줄로 적어, 그 기능을 확인하는 사람이 알 수 있게 한다
+
+```csharp
+// 예: 무조작 180초 뒤의 자동 절전을 끈다
+var flags = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+var saver = System.Type.GetType("Game.PowerSave, Assembly-CSharp");
+if (saver == null) { UnityEngine.Debug.LogWarning("[unity-rt] 시작 훅: PowerSave 를 못 찾음"); return true; }
+saver.GetField("_idleSeconds", flags).SetValue(null, 0f);
+return false;
+```

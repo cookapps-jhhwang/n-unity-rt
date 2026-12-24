@@ -1,7 +1,9 @@
 // Unity 설치, 공식 Unity CLI 호출
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { WINDOWS } from './files.ts'
+import { canTalk, exec } from './pipeline.ts'
 import { run, type RunResult, UTF8_ENV } from './sys.ts'
 
 // 공식 CLI 는 끝나기 전에 사용 통계를 보낸다. 명령마다 1초씩 늦어지므로 rt 가 부르는 것에서는 보내지 않게 한다 (실측: 1.04초 -> 0.04초)
@@ -26,12 +28,49 @@ export function projectEditorVersion(projectPath: string): string {
  * - 반환값: macOS 는 Unity.app, Windows 는 Unity.exe 가 있는 폴더. 설치돼 있지 않으면 설치 명령을 담아 실패
  */
 export async function editorAppPath(version: string): Promise<string> {
+  const found = hubEditor(version)
+  if (found) return found
+  // Unity Hub 가 아는 자리에 없으면 공식 CLI 에 묻는다. CLI 가 없으면 Hub 에서 설치하라고 알린다
+  if (!await hasCli()) throw new Error(`이 프로젝트의 Unity ${version} 을 찾지 못함. Unity Hub 에서 ${version} 을 설치한 뒤 다시 실행`)
   const r = await unity(['editors', '--installed', '--format', 'json'])
   if (!r.ok) throw new Error(`설치된 Unity 목록을 읽지 못함: ${(r.stderr || r.stdout).trim()}`)
-  const list: Array<{ version: string, location: string }> = JSON.parse(r.stdout).data.items
-  const hit = list.find(e => e.version === version)
-  if (!hit) throw new Error(`이 프로젝트의 Unity ${version} 이 설치돼 있지 않음. 설치: unity install ${version}`)
+  // CLI 버전에 따라 목록이 data 바로 아래에 오기도, data.items 에 오기도 한다 (1.0.0-beta.9 에서 실측)
+  const data = JSON.parse(r.stdout).data as Array<{ version: string, location: string }> | { items: Array<{ version: string, location: string }> }
+  const hit = (Array.isArray(data) ? data : data.items).find(e => e.version === version)
+  if (!hit) throw new Error(`이 프로젝트의 Unity ${version} 이 설치돼 있지 않음. Unity Hub 에서 설치하거나: unity install ${version}`)
   return WINDOWS ? dirname(hit.location) : hit.location
+}
+
+/**
+ * [Unity Hub 로 설치한 에디터 찾기]
+ * - 공식 CLI 없이 찾는다. Hub 의 기본 설치 폴더, 사용자가 바꾼 설치 폴더, Hub 에 직접 등록한 에디터 순서로 본다
+ * - 반환값: editorAppPath 와 같다 (macOS 는 Unity.app, Windows 는 Unity.exe 가 있는 폴더). 없으면 undefined
+ */
+export function hubEditor(version: string): string | undefined {
+  const hub = WINDOWS ? join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'UnityHub') : join(homedir(), 'Library', 'Application Support', 'UnityHub')
+  const inside = (root: string) => WINDOWS ? join(root, version, 'Editor') : join(root, version, 'Unity.app')
+  const json = (name: string): unknown => { try { return JSON.parse(readFileSync(join(hub, name), 'utf8')) } catch { return undefined } }
+  const roots = WINDOWS ? [join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Unity', 'Hub', 'Editor')] : ['/Applications/Unity/Hub/Editor']
+  const moved = json('secondaryInstallPath.json')
+  if (typeof moved === 'string' && moved) roots.push(moved)
+  const candidates = roots.map(inside)
+  // 직접 등록한 에디터. 파일 꼴이 Hub 버전마다 달라, 버전과 위치가 같이 든 항목을 찾아 쓴다
+  for (const name of ['editors-v2.json', 'editors.json']) {
+    const data = json(name) as { data?: unknown } | undefined
+    const items = Array.isArray(data?.data) ? data.data : data && typeof data === 'object' ? Object.values(data.data ?? data) : []
+    for (const item of items as Array<{ version?: string, location?: string | string[] }>) {
+      if (item?.version !== version) continue
+      // 등록된 위치는 실행 파일까지다 (Windows 는 Unity.exe)
+      for (const at of [item.location].flat()) if (typeof at === 'string') candidates.push(WINDOWS && /\.exe$/i.test(at) ? dirname(at) : at)
+    }
+  }
+  return candidates.find(f => existsSync(WINDOWS ? join(f, 'Unity.exe') : f))
+}
+
+let cli: Promise<boolean> | undefined
+// 공식 Unity CLI 가 깔려 있는지. 없어도 켜기, 값 조회, 로그는 된다 (pipeline.ts)
+export function hasCli(): Promise<boolean> {
+  return cli ??= run('unity', ['--version'], { timeoutMs: 15_000, env: CLI_ENV }).then(r => !r.missing && !r.denied)
 }
 
 export function editorBinary(app: string): string {
@@ -62,7 +101,7 @@ export function compilerPaths(app: string): { scripting: string, dotnet: string,
  */
 export async function unity(args: string[], timeoutMs = 60_000): Promise<RunResult> {
   const r = await run('unity', ['--no-banner', '--non-interactive', ...args], { timeoutMs, env: CLI_ENV })
-  if (r.missing) throw new Error('Unity CLI(unity 명령)가 없음. 설치 방법: https://docs.unity.com/en-us/unity-cli/use-unity-cli\n  이미 설치했으면 unity 가 있는 폴더가 PATH 에 있는지 확인')
+  if (r.missing) throw new Error('이 일에는 공식 Unity CLI(unity 명령)가 필요한데 없음. 설치 방법: https://docs.unity.com/en-us/unity-cli/use-unity-cli\n  이미 설치했으면 unity 가 있는 폴더가 PATH 에 있는지 확인')
   return r
 }
 
@@ -70,9 +109,21 @@ export async function unity(args: string[], timeoutMs = 60_000): Promise<RunResu
  * [슬롯 에디터에 명령 실행, JSON 결과]
  */
 export async function command<T>(project: string, args: string[], timeoutMs = 60_000): Promise<T> {
+  // 공식 CLI 를 거치지 않고 사본의 명령 서버에 직접 보낸다 (pipeline.ts). 옛 서버면 CLI 로 간다
+  if (canTalk(project)) return exec<T>(project, args, timeoutMs)
   const r = await unity(['command', '--project-path', project, '--result-only', '--format', 'json', ...args], timeoutMs)
   if (!r.ok) throw new Error(cliError(r))
-  return JSON.parse(r.stdout) as T
+  return resultOf(r.stdout) as T
+}
+
+/**
+ * [명령 결과 꺼내기]
+ * - 옛 Unity CLI(1.0.0-beta.9 에서 실측)는 --result-only 를 몰라 { success, command, data: { result } } 봉투째 준다. 그러면 result 만 꺼낸다
+ */
+export function resultOf(stdout: string): unknown {
+  const v = JSON.parse(stdout) as { success?: boolean, command?: string, data?: { result?: unknown } } | null
+  const wrapped = !!v && typeof v === 'object' && typeof v.command === 'string' && v.command.startsWith('command') && typeof v.success === 'boolean' && !!v.data && typeof v.data === 'object'
+  return wrapped ? v!.data!.result : v
 }
 
 /**

@@ -6,7 +6,8 @@ import { AGENT_ASSET, AGENT_CONFIG, AGENT_PACKAGE, agentPort, installAgent, move
 import { CLONE_TREE, isInUse, readIfExists, removePath, rename, RT_HOME, WINDOWS, writeAtomic } from './files.ts'
 import { isolatedCommand, productSuffix } from './home.ts'
 import { childrenOf, findProcesses, freePort, isAlive, listenSockets, processGroup, run, sleep, startDetached, terminate } from './sys.ts'
-import { cliError, editorAppPath, editorBinary, projectEditorVersion, unity } from './unity.ts'
+import { cliError, editorAppPath, editorBinary, projectEditorVersion, unity, hasCli } from './unity.ts'
+import { canTalk, ready } from './pipeline.ts'
 import { assertSpace, type Change, copyTree, copyWritable, mirror, search, tree } from './windows.ts'
 
 const SLOTS = join(RT_HOME, 'slots')
@@ -315,8 +316,15 @@ export async function createCopy(slot: Slot, library?: { project: string, copy: 
   if (library?.copy) overrideLock(slot)
   const manifest = readFileSync(join(slot.project, MANIFEST), 'utf8')
   if (!manifest.includes(`"${PIPELINE}"`)) {
-    const r = await unity(['pipeline', 'install', '--project-path', slot.project], 120_000)
-    if (!r.ok) throw new Error(`pipeline 패키지 설치 실패: ${cliError(r)}`)
+    if (await hasCli()) {
+      const r = await unity(['pipeline', 'install', '--project-path', slot.project], 120_000)
+      if (!r.ok) throw new Error(`pipeline 패키지 설치 실패: ${cliError(r)}`)
+    } else {
+      // 공식 CLI 가 없으면 사본 manifest 에 직접 적는다. 켜질 때 패키지 관리자가 받는다
+      const json = JSON.parse(manifest)
+      json.dependencies[PIPELINE] = PIPELINE_MIN
+      writeFileSync(join(slot.project, MANIFEST), JSON.stringify(json, null, 2) + '\n')
+    }
   }
   await overrideManifest(slot)
   isolateProduct(slot)
@@ -360,6 +368,7 @@ async function copyFolders(folders: Folder[], slot: Slot): Promise<string[]> {
 
 const PIPELINE = 'com.unity.pipeline'
 const PIPELINE_CONFIG = 'UserSettings/Packages/com.unity.pipeline/EditorPipelineConfig.json'
+const PIPELINE_CONFIG_OLD = 'ProjectSettings/Packages/com.unity.pipeline/EditorPipelineConfig.json'
 const PIPELINE_PORT_FILE = 'Library/Pipeline/.unity-pipeline-port'
 
 /**
@@ -369,11 +378,14 @@ const PIPELINE_PORT_FILE = 'Library/Pipeline/.unity-pipeline-port'
  * - 그래서 OS 가 준 임시 포트를 m_Port 로 지정한다. 다른 설정 값은 유지한다
  */
 async function pinPipelinePort(project: string): Promise<void> {
-  const file = join(project, PIPELINE_CONFIG)
-  const config = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}
-  config.m_Port = await freePort()
-  mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, JSON.stringify(config, null, 4))
+  const port = await freePort()
+  // 0.8 은 ProjectSettings 아래에서 읽는다 (실측). 옛 Unity CLI 가 사본에 0.8 을 깔았을 때를 위해 두 자리에 쓴다
+  for (const file of [join(project, PIPELINE_CONFIG), join(project, PIPELINE_CONFIG_OLD)]) {
+    const config = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}
+    config.m_Port = port
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify(config, null, 4))
+  }
 }
 
 /**
@@ -445,6 +457,7 @@ export function pipelineStarted(slot: Slot): boolean {
  */
 export async function pipelineReady(slot: Slot): Promise<boolean> {
   if (!pipelineStarted(slot)) return false
+  if (canTalk(slot.project, slot.editorPid)) return ready(slot.project)
   const r = await unity(['status', '--project-path', slot.project, '--format', 'json'], 15_000)
   return r.ok && r.stdout.includes('"state": "ready"')
 }
@@ -615,8 +628,16 @@ async function upgradePipeline(slot: Slot): Promise<void> {
   const version: string | undefined = manifest.dependencies[PIPELINE]
   if (!version || !olderThan(version, PIPELINE_MIN)) return
   await assertNotReferenced(slot, PIPELINE)
-  const r = await unity(['pipeline', 'upgrade', '--project-path', slot.project], 120_000)
-  if (!r.ok) throw new Error(`사본의 pipeline 패키지 업그레이드 실패 (${version}): ${cliError(r)}`)
+  if (await hasCli()) {
+    const r = await unity(['pipeline', 'upgrade', '--project-path', slot.project], 120_000)
+    if (!r.ok) throw new Error(`사본의 pipeline 패키지 업그레이드 실패 (${version}): ${cliError(r)}`)
+  }
+  // 공식 CLI 가 없거나, 옛 CLI 라 최소 버전까지 올리지 못했으면(1.0.0-beta.9 는 0.8 까지, 실측) 사본 manifest 에 직접 적는다. 패키지 관리자가 켜질 때 받는다
+  const file = join(slot.project, 'Packages', 'manifest.json'), after = JSON.parse(readFileSync(file, 'utf8'))
+  if (olderThan(after.dependencies[PIPELINE] ?? '0.0.0', PIPELINE_MIN)) {
+    after.dependencies[PIPELINE] = PIPELINE_MIN
+    writeFileSync(file, JSON.stringify(after, null, 2) + '\n')
+  }
 }
 
 /**

@@ -1,10 +1,14 @@
 // 게임 조작, 코드 반영. 목표 상태가 될 때까지 기다린 뒤 결과를 돌려준다
+import { readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { agentPort, type AgentState, askAgent, isCalm, queryAgent, tellAgent } from './agent.ts'
 import { clearImportPending, codeDirs, importPending, pipelineReady, pipelineStarted, type Slot, slotDir, stopHelpers, type SyncResult, syncSlot, usesBurst } from './slot.ts'
 import { REFUSED_LIMIT_MS } from './phase.ts'
 import { isAlive, sleep } from './sys.ts'
-import { cliError, unity } from './unity.ts'
+import { cliError, resultOf, unity } from './unity.ts'
+import { playHookFile } from './profile.ts'
+import { canTalk, exec } from './pipeline.ts'
+import { readIfExists } from './files.ts'
 
 /**
  * [상태가 조건에 맞을 때까지 대기]
@@ -92,6 +96,57 @@ export async function play(slot: Slot, scene: string | undefined, timeoutMs: num
     if (entered || idle > 20) throw new Error(`게임이 ${entered ? '시작하자마자 정지됨' : '시작되지 않음'}. 확인: unity-rt logs ${slot.name} --level error`)
     return false
   })
+}
+
+// 훅을 건 Unity 와 코드 묶음. 코드를 다시 불러오면(instance 가 바뀌면) 걸어 둔 것이 사라져 다시 건다
+const HOOK_MARK = 'hook-armed'
+
+/**
+ * [시작 훅 걸기]
+ * - 프로젝트의 on-play.cs(profile.ts)를 사본 Unity 에 건다. 게임이 실행 중인 동안 0.5초쯤마다 불리고, true 를 돌려주면 그 판에서는 그만 부른다.
+ *   게임을 다시 시작하면 처음부터 다시 부른다
+ * - 훅의 본문은 bool 을 돌려주는 C# 문장들이다. 유저 데이터처럼 늦게 준비되는 것은 준비될 때까지 false 를 돌려주며 기다린다
+ * - 명령으로 시작하든 화면의 버튼으로 시작하든 걸리게 양쪽에서 부른다. 같은 코드 묶음에는 한 번만 건다 (Unity 안에서도 한 번 더 확인한다)
+ * - 훅이 틀려도 게임 시작을 실패로 만들지 않는다. 이유만 알린다
+ */
+export async function armPlayHook(slot: Slot, state: AgentState, log: (s: string) => void): Promise<void> {
+  const file = playHookFile(slot.source)
+  if (!file) return
+  // 이번에 켠 사본의 명령 서버가 떠 있을 때만 건다. 없는 채로 공식 CLI 로 넘어가면 떠 있는 다른 에디터(사용자의 원본)에서 훅이 돌 수 있다
+  if (!pipelineStarted(slot)) return
+  const body = readFileSync(file, 'utf8'), version = String(statSync(file).mtimeMs)
+  const mark = join(slotDir(slot.name), HOOK_MARK), id = `${state.pid}:${state.instance}:${version}`
+  if (readIfExists(mark) === id) return
+  // 표식은 하나고 값이 훅의 판이다. 훅을 고쳐 다시 걸면 값이 달라져 먼저 건 것이 스스로 빠진다. 둘이 같이 돌면 서로 값을 덮는다
+  const code = `var key = "unity-rt.on-play"; var version = ${JSON.stringify(version)};
+if ((System.AppDomain.CurrentDomain.GetData(key) as string) == version) return "already";
+System.AppDomain.CurrentDomain.SetData(key, version);
+System.Func<bool> hook = () => {
+${body}
+};
+int count = 0; bool done = false, was = false;
+UnityEditor.EditorApplication.CallbackFunction tick = null;
+tick = () => {
+  if ((System.AppDomain.CurrentDomain.GetData(key) as string) != version) { UnityEditor.EditorApplication.update -= tick; return; }
+  if (!UnityEditor.EditorApplication.isPlaying) { was = false; return; }
+  if (!was) { was = true; done = false; count = 0; }
+  if (done || count++ % 30 != 0) return;
+  try { done = hook(); } catch (System.Exception e) { done = true; UnityEngine.Debug.LogWarning("[unity-rt] 시작 훅에서 예외. 이번 판에서는 그만 부름: " + e); }
+};
+UnityEditor.EditorApplication.update += tick;
+return "armed";`
+  const wrapped = join(slotDir(slot.name), 'on-play.wrapped.cs')
+  writeFileSync(wrapped, code)
+  try {
+    if (await evalCode(slot, { file: wrapped }, 30) === 'armed') log(`[rt] 시작 훅을 걸었음: ${file}`)
+    writeFileSync(mark, id)
+  } catch (e) {
+    const message = (e as Error).message
+    // 훅 코드가 틀린 것이면 표시해 두고 다시 컴파일하지 않는다(훅을 고치면 id 가 달라져 다시 건다).
+    // 연결이 끊겼거나 늦은 것이면 표시하지 않아 다음에 다시 건다. 표시해 버리면 그 판은 훅 없이 돈다
+    if (/COMPILATION_ERROR|error CS\d+/.test(message)) writeFileSync(mark, id)
+    log(`[rt] 시작 훅을 걸지 못함. 훅 없이 진행함 (${file})\n${message.split('\n').slice(0, 6).join('\n')}`)
+  }
 }
 
 export async function stop(slot: Slot): Promise<AgentState> {
@@ -191,10 +246,12 @@ export async function newErrors(slot: Slot): Promise<GameError[]> {
  */
 export async function evalCode(slot: Slot, source: { code: string } | { file: string }, timeoutSec: number): Promise<unknown> {
   const input = 'code' in source ? ['--code', source.code] : ['--file', source.file]
+  // 공식 CLI 를 거치지 않고 사본의 명령 서버에 직접 보낸다 (pipeline.ts). 옛 서버면 CLI 로 간다
+  if (canTalk(slot.project, slot.editorPid)) return exec(slot.project, ['script', 'eval', ...input, '--auto-import', 'true', '--timeout', String(timeoutSec)], (timeoutSec + 15) * 1000)
   const r = await unity(['command', '--project-path', slot.project, '--result-only', '--format', 'json', 'script', 'eval', '--',
     ...input, '--auto-import', 'true', '--timeout', String(timeoutSec)], (timeoutSec + 15) * 1000)
   if (!r.ok) throw new Error(cliError(r))
-  return JSON.parse(r.stdout)
+  return resultOf(r.stdout)
 }
 
 // speed 는 기다리는 동안만 쓴다. pause 면 참이 된 그 프레임에서 멈춘다

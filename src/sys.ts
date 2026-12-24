@@ -132,12 +132,27 @@ const SESSION_EXECUTABLES = new Set(['claude', 'codex'])
 export async function findSession(): Promise<(ProcessId & { name: string }) | undefined> {
   // Windows 에서는 하나를 볼 때도 전체를 읽는다. 한 번만 읽는다
   const all = WINDOWS ? await processes() : []
+  const infoOf = async (pid: number) => WINDOWS ? windowsInfo(all.find(p => p.pid === pid)) : processInfo(pid)
+  // 앱(Phalanx)이 정해 준 세션. 앱은 대화마다 AI 프로세스를 따로 띄우고 버튼으로도 명령을 실행한다.
+  // 정해 주지 않으면 대화마다 다른 세션이 돼 서로의 게임을 쓰지 못하고 사본을 새로 만든다
+  const given = Number(process.env.UNITY_RT_SESSION_PID)
+  if (given > 0) {
+    const info = await infoOf(given)
+    if (info) return { pid: given, started: info.started, name: 'app' }
+  }
   let pid = PARENT
   for (let depth = 0; depth < 20 && pid > 1; depth++) {
-    const info = WINDOWS ? windowsInfo(all.find(p => p.pid === pid)) : await processInfo(pid)
-    if (!info) return undefined
+    const info = await infoOf(pid)
+    if (!info) break
     if (SESSION_EXECUTABLES.has(info.name)) return { pid, started: info.started, name: info.name }
     pid = info.ppid
+  }
+  // Git Bash 의 프로그램(timeout, env, xargs 등)을 거쳐 실행하면 Windows 에서는 부모가 이미 끝나 있어 위로 올라갈 수 없다 (실측).
+  // 세션이 자식에게 주는 환경 변수의 pid 를 쓴다. 그 pid 가 지금도 세션 프로그램일 때만 믿는다
+  const hinted = Number(process.env.CLAUDE_PID)
+  if (WINDOWS && hinted > 0) {
+    const info = await infoOf(hinted)
+    if (info && SESSION_EXECUTABLES.has(info.name)) return { pid: hinted, started: info.started, name: info.name }
   }
   return undefined
 }

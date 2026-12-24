@@ -5,7 +5,9 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, openSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, request, type ServerResponse } from 'node:http'
 import { dirname, join } from 'node:path'
-import { type AgentReply, type AgentState, agentPort, askAgent, type CommandReply, tellAgent } from './agent.ts'
+import { type AgentReply, type AgentState, agentPort, askAgent, type CommandReply, isCalm, tellAgent } from './agent.ts'
+import { armPlayHook } from './game.ts'
+import { profileSettings } from './profile.ts'
 import { ROOT, RT_HOME, VERSION } from './files.ts'
 import { copyExpired, isOpening, liveOwners, ownersGone, stopReason } from './life.ts'
 import { readMemo } from './memo.ts'
@@ -139,8 +141,19 @@ export async function serveViewer(name: string, port: number): Promise<void> {
     intent = undefined
   }
 
+  // 화면의 버튼으로 시작한 게임에도 시작 훅을 건다 (명령으로 시작하면 rt 가 건다)
+  let arming = false, armedAt = 0
+  function armHook(): void {
+    // 걸지 못하면(코드를 다시 불러오는 중 등) 조금 뒤에 다시 한다. 볼 때마다 다시 하면 그동안 계속 컴파일한다
+    if (arming || Date.now() - armedAt < 5000 || reply.kind !== 'ok' || !reply.state.isPlaying || !isCalm(reply.state)) return
+    arming = true
+    armedAt = Date.now()
+    armPlayHook(slot, reply.state, log).catch(() => {}).finally(() => { arming = false })
+  }
+
   function judge(): void {
     settleIntent()
+    armHook()
     const kinds = new Set(recent.filter(e => running.has(e.id)).map(e => e.kind))
     verdict = decide({
       slot, editorAlive, starterAlive, reply, last,
@@ -199,7 +212,7 @@ export async function serveViewer(name: string, port: number): Promise<void> {
       usualMs: slot.lastStartMs, screen: hadFrame, notice, protected: isProtected(name),
       memo: readMemo(slot),
       canWake: (verdict.phase === 'off' || verdict.phase === 'failed') && !editorAlive && !closing,
-      game: s && { playing: s.isPlaying, paused: s.isPaused, frame: s.frame, cameras: s.cameras, speed: s.speed, errors: s.errors, muted: s.muted, screenError: s.screenError, deviceIdError: s.deviceIdError, width: s.width, height: s.height },
+      game: s && { playing: s.isPlaying, paused: s.isPaused, frame: s.frame, cameras: s.cameras, speed: s.speed, errors: s.errors, muted: s.muted, screenError: s.screenError, deviceIdError: profileSettings(slot.source).deviceIdLogin === false ? null : s.deviceIdError, width: s.width, height: s.height },
       recent: summarize(recent, running, 12),
     }
   }
@@ -291,7 +304,8 @@ export async function serveViewer(name: string, port: number): Promise<void> {
     const host = req.headers.host
     if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return false
     if (req.headers.origin && req.headers.origin !== `http://${host}`) return false
-    return req.url === '/' || req.headers['sec-fetch-site'] !== 'cross-site'
+    // 페이지 자체는 주소 뒤에 ?... 가 붙어도 내준다. 페이지를 받는 것만으로는 아무 일도 못 한다
+    return req.url === '/' || !!req.url?.startsWith('/?') || req.headers['sec-fetch-site'] !== 'cross-site'
   }
 
   async function act(action: string): Promise<CommandReply> {

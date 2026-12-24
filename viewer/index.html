@@ -4,6 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>unity-rt</title>
+<script>
+  // 그리기 전에 정한다. 뒤에 정하면 한 번 깜빡인다
+  (() => {
+    // 주소의 # 뒤를 먼저 본다. # 뒤는 서버로 가지 않아 옛 화면 서버에서도 거절되지 않는다
+    const q = new URLSearchParams(location.hash.length > 1 ? location.hash.slice(1) : location.search)
+    if (q.get('skin')) document.documentElement.dataset.skin = q.get('skin')
+    if (q.get('mode')) document.documentElement.dataset.mode = q.get('mode')
+  })()
+</script>
 <style>
   :root {
     color-scheme: light dark;
@@ -15,6 +24,17 @@
       --bg:#16181C; --stage:#0B0C0E; --text:#ECEEF1; --sub:#A3AAB5; --line:#2D3138; --btn:#23262C;
       --accent:#6BA5FF; --on-accent:#0B1730; --run:#5CCB8A; --hold:#F2A65A; --bad:#FF8A8F;
     }
+  }
+  /* Phalanx 앱 안에 들어갈 때(주소에 ?skin=phalanx). 앱과 같은 바탕과 보라 강조색을 쓴다 */
+  :root[data-skin="phalanx"] {
+    color-scheme: dark;
+    --bg:#12151B; --stage:#0B0C10; --text:#ECEEF3; --sub:#B1B6C3; --line:#242935; --btn:#1E222C;
+    --accent:#8F7DFF; --on-accent:#FFFFFF; --run:#3FD08F; --hold:#F3B44B; --bad:#F2677A;
+  }
+  :root[data-skin="phalanx"][data-mode="light"] {
+    color-scheme: light;
+    --bg:#FFFFFF; --stage:#EFEFEB; --text:#1C1F27; --sub:#4E5461; --line:#E3E3DD; --btn:#F3F3EF;
+    --accent:#6B57F0; --on-accent:#FFFFFF; --run:#17A86B; --hold:#9A5200; --bad:#C9354A;
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; }
