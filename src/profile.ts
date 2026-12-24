@@ -49,7 +49,7 @@ export async function powerSaveFiles(source: string): Promise<string[]> {
     .filter(f => named.test(f.slice(f.lastIndexOf('/') + 1)) && !/\/(Plugins|ThirdParty|_ThirdParty|Editor)\//i.test(`/${f}`)).slice(0, 3)
 }
 
-// deviceIdLogin: 이 게임이 기기 ID 로 로그인하는지. false 로 적으면 '기기 ID 를 나누지 못함' 경고를 내지 않는다 (Windows 에서는 늘 나누지 못한다)
+// deviceIdLogin: 이 게임이 기기 ID 로 로그인하는지. false 로 적으면 '기기 ID 를 나누지 못함' 경고를 내지 않는다 (나누지 못한 환경에서도 이 게임에는 영향이 없다는 뜻)
 export type ProfileSettings = { deviceIdLogin?: boolean }
 
 /**
